@@ -7,7 +7,6 @@ This module provides MCP tools for interacting with Google Chat API.
 import base64
 import logging
 import asyncio
-import re
 import ssl
 from typing import List, Optional
 
@@ -19,15 +18,26 @@ from mcp.types import ToolAnnotations
 # Auth & server utilities
 from auth.service_decorator import require_google_service, require_multiple_services
 from core.file_limits import FileTooLargeError, download_http_url_bytes
+from core.gcs_attachment_storage import gcs_files_enabled
 from core.server import server
 from core.utils import TransientNetworkError, UserInputError, handle_http_errors
 from gchat.chat_helpers import (
+    _clean_emails,
+    _create_message,
     _execute_chat_request,
     _extract_rich_links,
+    _format_search_message_ids,
+    _format_space_members,
+    _get_chat_message_json,
     _name_spaces,
     _none_if_blank,
     _none_if_null_sentinel,
+    _normalize_message_resource_name,
+    _normalize_space_resource_name,
+    _pin_message,
     _resolve_sender,
+    _setup_space,
+    _validate_space_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -67,13 +77,33 @@ async def list_spaces(
     user_google_email: str,
     page_size: int = 100,
     space_type: str = "all",  # "all", "room", "dm"
+    space_id: Optional[str] = None,
+    page_token: Optional[str] = None,
 ) -> str:
     """
-    Lists Google Chat spaces (rooms and direct messages) accessible to the user.
+    Lists Google Chat spaces (rooms and direct messages) accessible to the user,
+    or the members of one space.
+
+    Args:
+        space_id: Space (spaces/X or a bare ID X) whose members to list instead
+            of spaces, up to page_size: people, apps and groups with role and
+            invite state.
+        page_token: Token for the next page of spaces, taken from a previous
+            response. Keep all other arguments unchanged. Not used with space_id.
 
     Returns:
-        str: A formatted list of Google Chat spaces accessible to the user.
+        str: A formatted list of Google Chat spaces, or of the members of space_id.
+            When more spaces remain, a "Next page token" line is appended.
     """
+    space_id = _none_if_blank(space_id)
+    page_token = _none_if_blank(page_token)
+    if space_id is not None:
+        space_id = _normalize_space_resource_name(space_id)
+        logger.info(f"[list_spaces] Members of {space_id}")
+        return await _format_space_members(
+            chat_service, people_service, space_id, max(page_size, 1)
+        )
+
     logger.info(f"[list_spaces] Email={user_google_email}, Type={space_type}")
 
     # Build filter based on space_type
@@ -86,16 +116,28 @@ async def list_spaces(
     request_params = {"pageSize": page_size}
     if filter_param:
         request_params["filter"] = filter_param
+    if page_token:
+        request_params["pageToken"] = page_token
 
     response = await asyncio.to_thread(
         chat_service.spaces().list(**request_params).execute
     )
 
     spaces = response.get("spaces", [])
+    next_page_token = response.get("nextPageToken")
     if not spaces:
+        if next_page_token:
+            return (
+                f"No Chat spaces on this page for type '{space_type}', "
+                f"and more pages remain.\nNext page token: {next_page_token}"
+            )
+        if page_token:
+            return f"No more Chat spaces for type '{space_type}'."
         return f"No Chat spaces found for type '{space_type}'."
 
-    space_labels = await _name_spaces(chat_service, people_service, spaces)
+    space_labels = await _name_spaces(
+        chat_service, people_service, spaces, user_google_email
+    )
     output = [f"Found {len(spaces)} Chat spaces (type: {space_type}):"]
     for space in spaces:
         space_id = space.get("name", "")
@@ -103,6 +145,8 @@ async def list_spaces(
         space_type_actual = space.get("spaceType", "UNKNOWN")
         output.append(f"- {space_name} (ID: {space_id}, Type: {space_type_actual})")
 
+    if next_page_token:
+        output.append(f"Next page token: {next_page_token}")
     return "\n".join(output)
 
 
@@ -117,7 +161,11 @@ async def list_spaces(
 )
 @require_multiple_services(
     [
-        {"service_type": "chat", "scopes": "chat_read", "param_name": "chat_service"},
+        {
+            "service_type": "chat",
+            "scopes": ["chat_read", "chat_spaces_readonly"],
+            "param_name": "chat_service",
+        },
         {
             "service_type": "people",
             "scopes": "contacts_read",
@@ -134,9 +182,11 @@ async def get_messages(
     page_size: int = 50,
     order_by: str = "createTime desc",
     message_filter: Optional[str] = None,
+    page_token: Optional[str] = None,
+    message_id: Optional[str] = None,
 ) -> str:
     """
-    Retrieves messages from a Google Chat space.
+    Lists Chat messages, or retrieves one message as JSON including cards and buttons.
 
     Args:
         message_filter: Optional filter string using the Chat API filter syntax.
@@ -145,30 +195,53 @@ async def get_messages(
                           'createTime > "2026-03-18T00:00:00-03:00"'
                           'createTime > "2026-03-18T00:00:00-03:00" AND createTime < "2026-03-19T00:00:00-03:00"'
                           'thread.name = spaces/X/threads/Y'
+        page_token: Token for the next page, taken from a previous response. Keep all other arguments unchanged.
+        message_id: Full resource name (spaces/X/messages/Y) in space_id. If set,
+                    returns that one message as JSON and ignores the listing options.
 
     Returns:
-        str: Formatted messages from the specified space.
+        str: A single message as JSON when message_id is provided; otherwise,
+            formatted messages with a next page token when more messages remain.
     """
+    space_id = _normalize_space_resource_name(space_id)
+    message_id = _none_if_blank(message_id)
+    if message_id is not None:
+        return await _get_chat_message_json(chat_service, space_id, message_id)
     logger.info(f"[get_messages] Space ID: '{space_id}' for user '{user_google_email}'")
 
     # Get space info first
     space_info = await asyncio.to_thread(
         chat_service.spaces().get(name=space_id).execute
     )
-    space_labels = await _name_spaces(chat_service, people_service, [space_info])
+    space_labels = await _name_spaces(
+        chat_service, people_service, [space_info], user_google_email
+    )
     space_name = space_labels[space_info.get("name")]
 
     # Get messages
     list_params = {"parent": space_id, "pageSize": page_size, "orderBy": order_by}
     if message_filter is not None:
         list_params["filter"] = message_filter
+    if page_token:
+        list_params["pageToken"] = page_token
     response = await asyncio.to_thread(
         chat_service.spaces().messages().list(**list_params).execute
     )
 
     messages = response.get("messages", [])
+    next_page_token = response.get("nextPageToken")
     if not messages:
-        return f"No messages found in space '{space_name}' (ID: {space_id})."
+        if next_page_token:
+            return (
+                f"No messages on this page in space '{space_name}' (ID: {space_id}), "
+                f"and more pages remain.\nNext page token: {next_page_token}"
+            )
+        matching = " matching the filter" if message_filter else ""
+        if page_token:
+            return (
+                f"No more messages{matching} in space '{space_name}' (ID: {space_id})."
+            )
+        return f"No messages{matching} found in space '{space_name}' (ID: {space_id})."
 
     # Pre-resolve unique senders sequentially. The underlying googleapiclient/httplib2
     # service objects are not safe to fan out across worker threads.
@@ -180,14 +253,16 @@ async def get_messages(
             sender_lookup[key] = s
     sender_map = {}
     for key, sender_obj in sender_lookup.items():
-        sender_map[key] = await _resolve_sender(people_service, sender_obj)
+        sender_map[key] = await _resolve_sender(
+            people_service, sender_obj, user_google_email
+        )
 
     output = [f"Messages from '{space_name}' (ID: {space_id}):\n"]
     for msg in messages:
         sender_obj = msg.get("sender", {})
         sender_key = sender_obj.get("name", "")
         sender = sender_map.get(sender_key) or await _resolve_sender(
-            people_service, sender_obj
+            people_service, sender_obj, user_google_email
         )
         create_time = msg.get("createTime", "Unknown Time")
         text_content = msg.get("text", "No text content")
@@ -228,6 +303,8 @@ async def get_messages(
             output.append(f"  [reactions: {', '.join(parts)}]")
         output.append(f"  (Message ID: {msg_name})\n")
 
+    if next_page_token:
+        output.append(f"Next page token: {next_page_token}")
     return "\n".join(output)
 
 
@@ -245,31 +322,50 @@ async def get_messages(
 async def send_message(
     service,
     user_google_email: str,
-    space_id: str,
     message_text: str,
+    space_id: Optional[str] = None,
     thread_key: Optional[str] = None,
     thread_name: Optional[str] = None,
     message_name: Optional[str] = None,
+    create_space_name: Optional[str] = None,
+    member_emails: Optional[List[str]] = None,
+    pin: bool = False,
 ) -> str:
     """
     Sends a message to a Google Chat space, or edits a message already sent there.
+    Can also create a new named space first, and pin the sent or edited message.
 
     Args:
+        space_id: Target space (e.g. spaces/X). Required unless create_space_name is set.
         thread_name: Reply in an existing thread by its resource name (e.g. spaces/X/threads/Y).
         thread_key: Reply in a thread by app-defined key (creates thread if not found).
         message_name: Edit this message in place instead of sending a new one
             (e.g. spaces/X/messages/Y, as returned by send_message or get_messages).
             Must be a message of space_id. Only the text is replaced, and only the
             author can edit their own message.
+        create_space_name: Create a new named space with this display name, then
+            send the message into it. Cannot be combined with space_id,
+            message_name or thread_name.
+        member_emails: With create_space_name, email addresses of people (not
+            groups) to add to the new space, at most 49. You are added automatically.
+        pin: Pin the sent or edited message in its space.
 
     Returns:
         str: Confirmation message with the sent or updated message details.
     """
-    logger.info(f"[send_message] Email: '{user_google_email}', Space: '{space_id}'")
-
+    space_id = _none_if_blank(space_id)
+    if space_id is not None:
+        space_id = _normalize_space_resource_name(space_id)
     thread_key = _none_if_blank(thread_key)
     thread_name = _none_if_blank(thread_name)
     message_name = _none_if_null_sentinel(message_name)
+    create_space_name = _none_if_blank(create_space_name)
+    member_emails = _clean_emails(member_emails, user_google_email)
+    logger.info(f"[send_message] Email: '{user_google_email}', Space: '{space_id}'")
+
+    _validate_space_target(
+        space_id, message_name, create_space_name, member_emails, thread_name
+    )
 
     if message_name is not None:
         if thread_name or thread_key:
@@ -277,13 +373,8 @@ async def send_message(
                 "message_name cannot be combined with thread_name or thread_key: "
                 "editing a message cannot move it to another thread."
             )
-        message_match = re.fullmatch(r"spaces/([^/]+)/messages/[^/]+", message_name)
-        if message_match is None:
-            raise UserInputError(
-                f"Invalid message_name '{message_name}'. "
-                "Expected the full resource name, e.g. spaces/X/messages/Y."
-            )
-        if f"spaces/{message_match.group(1)}" != space_id:
+        message_name = _normalize_message_resource_name(message_name, "message_name")
+        if message_name.split("/messages/", 1)[0] != space_id:
             raise UserInputError(
                 f"message_name '{message_name}' does not belong to space '{space_id}'. "
                 "Expected the full resource name, e.g. spaces/X/messages/Y."
@@ -305,10 +396,18 @@ async def send_message(
             f"Message updated in space '{space_id}' by {user_google_email}. "
             f"Message ID: {message.get('name', message_name)}, Time: {update_time}"
         )
+        if pin:
+            msg += f"\n{await _pin_message(service, space_id, message_name)}"
         logger.info(
             f"Successfully updated message '{message_name}' by {user_google_email}"
         )
         return msg
+
+    space_note = ""
+    if create_space_name is not None:
+        space_id, space_note = await _setup_space(
+            service, create_space_name, member_emails
+        )
 
     message_body = {"text": message_text}
 
@@ -322,14 +421,16 @@ async def send_message(
         message_body["thread"] = {"threadKey": thread_key}
         request_params["messageReplyOption"] = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
 
-    message = await asyncio.to_thread(
-        service.spaces().messages().create(**request_params).execute
+    message = await _create_message(
+        service, request_params, created_space=create_space_name is not None
     )
 
     sent_message_name = message.get("name", "")
     create_time = message.get("createTime", "")
 
-    msg = f"Message sent to space '{space_id}' by {user_google_email}. Message ID: {sent_message_name}, Time: {create_time}"
+    msg = f"{space_note}Message sent to space '{space_id}' by {user_google_email}. Message ID: {sent_message_name}, Time: {create_time}"
+    if pin:
+        msg += f"\n{await _pin_message(service, space_id, sent_message_name)}"
     logger.info(
         f"Successfully sent message to space '{space_id}' by {user_google_email}"
     )
@@ -347,7 +448,11 @@ async def send_message(
 )
 @require_multiple_services(
     [
-        {"service_type": "chat", "scopes": "chat_read", "param_name": "chat_service"},
+        {
+            "service_type": "chat",
+            "scopes": ["chat_read", "chat_spaces_readonly"],
+            "param_name": "chat_service",
+        },
         {
             "service_type": "people",
             "scopes": "contacts_read",
@@ -406,6 +511,7 @@ async def search_messages(
 
     # If specific space provided, search within that space
     if space_id:
+        space_id = _normalize_space_resource_name(space_id)
         list_params = {
             "parent": space_id,
             "pageSize": page_size,
@@ -428,13 +534,20 @@ async def search_messages(
             msg["_space"] = space
         context = f"space '{space_id}'"
     else:
-        # Search across all accessible spaces
-        spaces_response = await _execute_chat_request(
-            lambda: chat_service.spaces().list(pageSize=100),
-            request_label="listing accessible spaces",
-            retries=_SEARCH_MESSAGES_SSL_RETRIES,
-        )
-        spaces = spaces_response.get("spaces", [])
+        # Search across accessible spaces, paging until max_spaces are listed
+        spaces = []
+        list_params = {"pageSize": 100}
+        while True:
+            spaces_response = await _execute_chat_request(
+                lambda: chat_service.spaces().list(**list_params),
+                request_label="listing accessible spaces",
+                retries=_SEARCH_MESSAGES_SSL_RETRIES,
+            )
+            spaces.extend(spaces_response.get("spaces", []))
+            next_page_token = spaces_response.get("nextPageToken")
+            if len(spaces) >= max_spaces or not next_page_token:
+                break
+            list_params["pageToken"] = next_page_token
         spaces_to_search = spaces[:max_spaces]
         fetch_semaphore = asyncio.Semaphore(
             _SEARCH_MESSAGES_MAX_CONCURRENT_SPACE_FETCHES
@@ -485,7 +598,10 @@ async def search_messages(
                 "A transient SSL error occurred in 'search_messages' while searching Chat spaces. "
                 "Please try again shortly."
             )
-        context = "all accessible spaces"
+        if len(spaces) > len(spaces_to_search) or spaces_response.get("nextPageToken"):
+            context = f"the first {len(spaces_to_search)} accessible spaces"
+        else:
+            context = "all accessible spaces"
 
     # Client-side text filtering (text: operator is not supported by the API)
     if query:
@@ -510,12 +626,15 @@ async def search_messages(
             sender_lookup[key] = s
     sender_map = {}
     for key, sender_obj in sender_lookup.items():
-        sender_map[key] = await _resolve_sender(people_service, sender_obj)
+        sender_map[key] = await _resolve_sender(
+            people_service, sender_obj, user_google_email
+        )
 
     space_names = await _name_spaces(
         chat_service,
         people_service,
         [msg["_space"] for msg in messages if msg.get("_space")],
+        user_google_email,
     )
 
     output = [f"Found {len(messages)} messages matching '{search_desc}' in {context}:"]
@@ -523,7 +642,7 @@ async def search_messages(
         sender_obj = msg.get("sender", {})
         sender_key = sender_obj.get("name", "")
         sender = sender_map.get(sender_key) or await _resolve_sender(
-            people_service, sender_obj
+            people_service, sender_obj, user_google_email
         )
         create_time = msg.get("createTime", "Unknown Time")
         text_content = msg.get("text", "No text content")
@@ -540,8 +659,9 @@ async def search_messages(
             f" [attachment: {a.get('contentName', 'unnamed')} ({a.get('contentType', 'unknown type')})]"
             for a in attachments
         )
+        summary = f"[{create_time}] {sender} in '{space_name}': {text_content}{links_suffix}{att_suffix}"
         output.append(
-            f"- [{create_time}] {sender} in '{space_name}': {text_content}{links_suffix}{att_suffix}"
+            f"- {' '.join(summary.split())}\n  {_format_search_message_ids(msg)}"
         )
 
     return "\n".join(output)
@@ -574,6 +694,7 @@ async def create_reaction(
     Returns:
         str: Confirmation message.
     """
+    message_id = _normalize_message_resource_name(message_id)
     logger.info(f"[create_reaction] Message: '{message_id}', Emoji: '{emoji_unicode}'")
 
     reaction = await asyncio.to_thread(
@@ -621,6 +742,7 @@ async def download_chat_attachment(
     Returns:
         str: Attachment metadata with either a local file path or download URL.
     """
+    message_id = _normalize_message_resource_name(message_id)
     logger.info(
         f"[download_chat_attachment] Message: '{message_id}', Index: {attachment_index}"
     )
@@ -689,10 +811,10 @@ async def download_chat_attachment(
     size_bytes = len(file_bytes)
     size_kb = size_bytes / 1024
 
-    # Check if we're in stateless mode (can't save files)
+    # Stateless mode has no file storage unless GCS staging is configured.
     from auth.oauth_config import is_stateless_mode
 
-    if is_stateless_mode():
+    if is_stateless_mode() and not gcs_files_enabled():
         # 75 input bytes encode to at most 100 base64 characters; do not encode
         # the entire attachment merely to return a short preview.
         b64_preview = base64.urlsafe_b64encode(file_bytes[:75]).decode("utf-8")[:100]
@@ -711,8 +833,12 @@ async def download_chat_attachment(
     from core.config import get_transport_mode
 
     storage = get_attachment_storage()
-    result = storage.save_attachment_bytes(
-        file_bytes=file_bytes, filename=filename, mime_type=content_type
+    # The GCS backend uploads over the network, so keep it off the event loop.
+    result = await asyncio.to_thread(
+        storage.save_attachment_bytes,
+        file_bytes=file_bytes,
+        filename=filename,
+        mime_type=content_type,
     )
 
     result_lines = [
@@ -727,7 +853,7 @@ async def download_chat_attachment(
             "\nThe file has been saved to disk and can be accessed directly via the file path."
         )
     else:
-        download_url = get_attachment_url(result.file_id)
+        download_url = await asyncio.to_thread(get_attachment_url, result.file_id)
         result_lines.append(f"\nDownload URL: {download_url}")
         result_lines.append("\nThe file will expire after 1 hour.")
 

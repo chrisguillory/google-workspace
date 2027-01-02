@@ -6,7 +6,9 @@ to simplify the implementation of document editing tools.
 """
 
 import logging
+from datetime import datetime, timezone as dt_timezone
 from typing import Dict, Any, Optional, List
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,11 @@ VALID_SUGGESTIONS_VIEW_MODES = (
     "SUGGESTIONS_INLINE",
     "PREVIEW_SUGGESTIONS_ACCEPTED",
     "PREVIEW_WITHOUT_SUGGESTIONS",
+)
+
+VALID_WRITE_MODES = (
+    "EDIT",
+    "SUGGEST",
 )
 
 VALID_TEXT_BASELINE_OFFSETS = (
@@ -115,6 +122,42 @@ def validate_suggestions_view_mode(suggestions_view_mode: str) -> Optional[str]:
     return (
         "Error: suggestions_view_mode must be one of "
         f"{', '.join(VALID_SUGGESTIONS_VIEW_MODES)}, got '{suggestions_view_mode}'"
+    )
+
+
+def validate_write_mode(write_mode: str) -> Optional[str]:
+    """Return an error message when write_mode is invalid."""
+    if write_mode in VALID_WRITE_MODES:
+        return None
+
+    return (
+        "Error: write_mode must be one of "
+        f"{', '.join(VALID_WRITE_MODES)}, got '{write_mode}'"
+    )
+
+
+def build_batch_update_body(
+    requests: List[Dict[str, Any]], write_mode: str = "EDIT"
+) -> Dict[str, Any]:
+    """Build a documents.batchUpdate body; SUGGEST records requests as suggestions."""
+    body: Dict[str, Any] = {"requests": requests}
+    if write_mode == "SUGGEST":
+        body["writeControl"] = {"writeMode": "SUGGEST"}
+    return body
+
+
+def suggestion_save_error(result: Dict[str, Any], write_mode: str) -> Optional[str]:
+    """Return an error when Docs reports a SUGGEST batch failed to save."""
+    if write_mode != "SUGGEST":
+        return None
+    if result.get("commentUpdateState") != "ALL_FAILED_UNKNOWN_REASON":
+        return None
+
+    return (
+        "Google Docs did not save these changes as suggestions "
+        "(commentUpdateState=ALL_FAILED_UNKNOWN_REASON). The document may have "
+        "been edited directly; check its version history before retrying, since "
+        "retrying could duplicate the change."
     )
 
 
@@ -1283,6 +1326,115 @@ def create_insert_image_request(
     return request
 
 
+def create_insert_person_request(
+    index: Optional[int],
+    email: str,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Create an insertPerson request that adds a person smart chip for ``email``."""
+    return {
+        "insertPerson": {
+            "personProperties": {"email": email},
+            **_build_location(
+                index=index,
+                tab_id=tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            ),
+        }
+    }
+
+
+def create_dropdown_definition_request(
+    title: str,
+    options: list[dict[str, Any]],
+    dropdown_definition_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a tab-scoped native dropdown definition without modifying document text."""
+    choices = []
+    for option in options:
+        choice = {"displayValue": option["display_value"]}
+        if option.get("option_id") is not None:
+            choice["optionId"] = option["option_id"]
+        style = {}
+        for source, target in (
+            ("text_color", "foregroundColor"),
+            ("background_color", "backgroundColor"),
+        ):
+            if option.get(source) is not None:
+                style[target] = _build_optional_color(option[source], source)
+        if style:
+            choice["textStyle"] = style
+        choices.append(choice)
+    definition = {"dropdownDefinitionProperties": {"title": title, "options": choices}}
+    if dropdown_definition_id is not None:
+        definition["dropdownDefinitionId"] = dropdown_definition_id
+    request = {"dropdownDefinition": definition}
+    if tab_id is not None:
+        request["tabId"] = tab_id
+    return {"createDropdownDefinition": request}
+
+
+def create_insert_dropdown_request(
+    index: Optional[int],
+    dropdown_definition_id: str,
+    selected_option_id: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Insert a native chip referencing a definition in the same tab."""
+    request = {
+        "dropdownDefinitionId": dropdown_definition_id,
+        **_build_location(index, tab_id, segment_id, end_of_segment),
+    }
+    if selected_option_id is not None:
+        request["selectedOptionId"] = selected_option_id
+    return {"insertDropdown": request}
+
+
+def create_insert_date_request(
+    index: Optional[int],
+    date: str,
+    date_format: Optional[str] = None,
+    time_format: Optional[str] = None,
+    timezone: Optional[str] = None,
+    tab_id: Optional[str] = None,
+    segment_id: Optional[str] = None,
+    end_of_segment: bool = False,
+) -> Dict[str, Any]:
+    """Create an insertDate request; a date-only value is sent as noon in ``timezone`` or UTC."""
+    moment = datetime.fromisoformat(date.replace("Z", "+00:00"))
+    if "T" not in date:
+        moment = moment.replace(
+            hour=12, tzinfo=ZoneInfo(timezone) if timezone else dt_timezone.utc
+        )
+    props: Dict[str, Any] = {
+        "timestamp": moment.astimezone(dt_timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z"),
+        "dateFormat": date_format or "DATE_FORMAT_MONTH_DAY_YEAR_ABBREVIATED",
+    }
+    if time_format:
+        props["timeFormat"] = time_format
+    if timezone:
+        props["timeZoneId"] = timezone
+    return {
+        "insertDate": {
+            "dateElementProperties": props,
+            **_build_location(
+                index=index,
+                tab_id=tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            ),
+        }
+    }
+
+
 def create_bullet_list_request(
     start_index: int,
     end_index: int,
@@ -1535,6 +1687,7 @@ def create_update_section_style_request(
     start_index: int,
     end_index: int,
     *,
+    tab_id: Optional[str] = None,
     margin_top: Optional[float] = None,
     margin_bottom: Optional[float] = None,
     margin_left: Optional[float] = None,
@@ -1570,7 +1723,7 @@ def create_update_section_style_request(
 
     return {
         "updateSectionStyle": {
-            "range": _build_range(start_index, end_index),
+            "range": _build_range(start_index, end_index, tab_id),
             "sectionStyle": section_style,
             "fields": ",".join(fields),
         }
@@ -1581,15 +1734,24 @@ def create_create_header_footer_request(
     section_type: str,
     header_footer_type: str = "DEFAULT",
     section_break_index: Optional[int] = None,
+    tab_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a createHeader/createFooter request."""
+    """Create a createHeader/createFooter request.
+
+    Only sectionBreakLocation carries a tab ID, so a tab-wide header or footer
+    points at the tab's first section break, which applies to its DocumentStyle.
+    """
     header_footer_type_upper = header_footer_type.upper()
     if header_footer_type_upper == "FIRST_PAGE_ONLY":
         header_footer_type_upper = "DEFAULT"
 
     request: Dict[str, Any] = {"type": header_footer_type_upper}
+    if tab_id and section_break_index is None:
+        section_break_index = 0
     if section_break_index is not None:
         request["sectionBreakLocation"] = {"index": section_break_index}
+        if tab_id:
+            request["sectionBreakLocation"]["tabId"] = tab_id
 
     if section_type == "header":
         return {"createHeader": request}
@@ -1890,6 +2052,10 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "update_section_style": ["start_index", "end_index"],
         "create_header_footer": ["section_type"],
         "insert_image": ["image_uri"],
+        "insert_person": ["email"],
+        "create_dropdown_definition": ["title", "options"],
+        "insert_dropdown": ["dropdown_definition_id"],
+        "insert_date": ["date"],
         "insert_doc_tab": ["title", "index"],
         "delete_doc_tab": ["tab_id"],
         "update_doc_tab": ["tab_id", "title"],
@@ -1929,6 +2095,9 @@ def validate_operation(operation: Dict[str, Any]) -> tuple[bool, str]:
         "insert_page_break",
         "insert_section_break",
         "insert_image",
+        "insert_person",
+        "insert_date",
+        "insert_dropdown",
     }:
         provided = sum(
             [operation.get("index") is not None, bool(operation.get("end_of_segment"))]
@@ -1958,7 +2127,7 @@ TAB_HEADER_FORMAT = "\n--- TAB: {tab_name} (ID: {tab_id}) ---\n"
 
 def utf16_length(text: str) -> int:
     """Number of Google Docs index units in Unicode text (two for non-BMP characters)."""
-    return len(text.encode("utf-16-le")) // 2
+    return len(text.encode("utf-16-le", errors="surrogatepass")) // 2
 
 
 def _paragraph_element_text(element: Dict[str, Any]) -> str:

@@ -15,6 +15,8 @@ from gdocs.docs_anchors import (
 )
 from gdocs.docs_helpers import (
     utf16_length,
+    build_batch_update_body,
+    suggestion_save_error,
     create_insert_text_request,
     create_delete_range_request,
     create_format_text_request,
@@ -25,6 +27,10 @@ from gdocs.docs_helpers import (
     create_insert_page_break_request,
     create_insert_section_break_request,
     create_insert_image_request,
+    create_insert_person_request,
+    create_insert_date_request,
+    create_dropdown_definition_request,
+    create_insert_dropdown_request,
     create_bullet_list_request,
     create_delete_bullet_list_request,
     create_named_range_request,
@@ -74,6 +80,14 @@ def _find_document_tab(tabs: list, target_tab_id: str) -> dict | None:
     return None
 
 
+def _target_document_tab(doc: dict[str, Any], tab_id: str | None) -> dict | None:
+    """documentTab for tab_id, else the first tab, else a doc without tabs."""
+    tabs = doc.get("tabs", [])
+    if tab_id:
+        return _find_document_tab(tabs, tab_id)
+    return _first_document_tab(tabs) if tabs else doc
+
+
 class BatchOperationManager:
     """
     High-level manager for Google Docs batch operations.
@@ -95,7 +109,10 @@ class BatchOperationManager:
         self.validation_manager = ValidationManager()
 
     async def execute_batch_operations(
-        self, document_id: str, operations: list[dict[str, Any]]
+        self,
+        document_id: str,
+        operations: list[dict[str, Any]],
+        write_mode: str = "EDIT",
     ) -> tuple[bool, str, dict[str, Any]]:
         """
         Execute multiple document operations in a single atomic batch.
@@ -105,6 +122,8 @@ class BatchOperationManager:
         Args:
             document_id: ID of the document to update
             operations: List of operation dictionaries
+            write_mode: "EDIT" applies the changes; "SUGGEST" records them as
+                suggested edits
 
         Returns:
             Tuple of (success, message, metadata)
@@ -143,7 +162,13 @@ class BatchOperationManager:
             revision_before = await self._get_revision_id(document_id)
 
             # Execute the batch
-            result = await self._execute_batch_requests(document_id, requests)
+            result = await self._execute_batch_requests(
+                document_id, requests, write_mode
+            )
+
+            save_error = suggestion_save_error(result, write_mode)
+            if save_error:
+                return False, save_error, {}
 
             # Process results
             metadata = {
@@ -204,13 +229,28 @@ class BatchOperationManager:
             if created_tabs:
                 metadata["created_tabs"] = created_tabs
 
+            dropdown_results = self._extract_dropdown_results(requests, result)
+            if dropdown_results:
+                metadata["dropdown_results"] = dropdown_results
+
             summary = self._build_operation_summary(operation_descriptions)
             msg = f"Successfully executed {len(operations)} operations ({summary})"
+            if write_mode == "SUGGEST":
+                msg += " as suggested edits"
             if created_tabs:
                 tab_info = ", ".join(
                     f"'{t['title']}' (tab_id: {t['tab_id']})" for t in created_tabs
                 )
                 msg += f". Created tabs: {tab_info}"
+
+            replace_verb = (
+                "Suggested replacing" if write_mode == "SUGGEST" else "Replaced"
+            )
+            for request, reply in zip(requests, result.get("replies", [])):
+                if "replaceAllText" in request:
+                    count = reply.get("replaceAllText", {}).get("occurrencesChanged", 0)
+                    find_text = request["replaceAllText"]["containsText"]["text"]
+                    msg += f". {replace_verb} {count} occurrence(s) of '{find_text}'"
 
             return True, msg, metadata
 
@@ -246,6 +286,9 @@ class BatchOperationManager:
                 "insert_page_break",
                 "insert_section_break",
                 "insert_image",
+                "insert_person",
+                "insert_date",
+                "insert_dropdown",
             }:
                 return "Semantic anchors are supported only for insertion operations."
             valid, error = validate_operation(op)
@@ -304,13 +347,7 @@ class BatchOperationManager:
         doc: dict[str, Any], tab_id: str | None, segment_id: str | None = None
     ) -> dict[str, Any] | None:
         """Select one tab and its body, header, footer or footnote coordinate space."""
-        tabs = doc.get("tabs", [])
-        if tab_id:
-            tab = _find_document_tab(tabs, tab_id)
-        elif tabs:
-            tab = _first_document_tab(tabs)
-        else:
-            tab = doc
+        tab = _target_document_tab(doc, tab_id)
         if tab is None:
             return None
         if not segment_id:
@@ -406,7 +443,9 @@ class BatchOperationManager:
             return None
 
         doc = await asyncio.to_thread(
-            self.service.documents().get(documentId=document_id).execute
+            self.service.documents()
+            .get(documentId=document_id, includeTabsContent=True)
+            .execute
         )
 
         style_field_map = {
@@ -422,19 +461,22 @@ class BatchOperationManager:
             },
         }
 
-        section_breaks: dict[int, dict[str, Any]] = {}
-        for element in doc.get("body", {}).get("content", []):
-            if "sectionBreak" in element:
-                section_breaks[element.get("startIndex", 0)] = element["sectionBreak"]
-
         for op in create_ops:
+            tab = _target_document_tab(doc, op.get("tab_id"))
+            if tab is None:
+                return f"Tab '{op.get('tab_id')}' not found in document {document_id}."
+            section_breaks: dict[int, dict[str, Any]] = {
+                element.get("startIndex", 0): element["sectionBreak"]
+                for element in tab.get("body", {}).get("content", [])
+                if "sectionBreak" in element
+            }
             section_type = op["section_type"]
             header_footer_type = op.get("header_footer_type", "DEFAULT")
             style_field = style_field_map[section_type][header_footer_type]
             section_break_index = op.get("section_break_index")
 
             if section_break_index is None:
-                if doc.get("documentStyle", {}).get(style_field):
+                if tab.get("documentStyle", {}).get(style_field):
                     return (
                         "Batch operation failed: the requested header/footer already exists. "
                         "For normal header or footer text, use update_doc_headers_footers "
@@ -927,6 +969,7 @@ class BatchOperationManager:
             request = create_update_section_style_request(
                 op["start_index"],
                 op["end_index"],
+                tab_id=tab_id,
                 margin_top=op.get("margin_top"),
                 margin_bottom=op.get("margin_bottom"),
                 margin_left=op.get("margin_left"),
@@ -950,6 +993,7 @@ class BatchOperationManager:
                 op["section_type"],
                 op.get("header_footer_type", "DEFAULT"),
                 op.get("section_break_index"),
+                tab_id,
             )
             description = f"create {op['section_type']} ({op.get('header_footer_type', 'DEFAULT')})"
 
@@ -967,6 +1011,54 @@ class BatchOperationManager:
                 f"insert image at end of segment '{segment_id or 'body'}'"
                 if end_of_segment
                 else f"insert image at {op.get('index')}"
+            )
+
+        elif op_type == "insert_person":
+            request = create_insert_person_request(
+                op.get("index"),
+                op["email"],
+                tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            )
+            description = (
+                f"mention {op['email']} at end of segment '{segment_id or 'body'}'"
+                if end_of_segment
+                else f"mention {op['email']} at {op.get('index')}"
+            )
+
+        elif op_type == "create_dropdown_definition":
+            request = create_dropdown_definition_request(
+                op["title"], op["options"], op.get("dropdown_definition_id"), tab_id
+            )
+            description = f"create dropdown definition '{op['title']}'"
+
+        elif op_type == "insert_dropdown":
+            request = create_insert_dropdown_request(
+                op.get("index"),
+                op["dropdown_definition_id"],
+                op.get("selected_option_id"),
+                tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            )
+            description = f"insert dropdown '{op['dropdown_definition_id']}'"
+
+        elif op_type == "insert_date":
+            request = create_insert_date_request(
+                op.get("index"),
+                op["date"],
+                op.get("date_format"),
+                op.get("time_format"),
+                op.get("timezone"),
+                tab_id,
+                segment_id=segment_id,
+                end_of_segment=end_of_segment,
+            )
+            description = (
+                f"date chip {op['date']} at end of segment '{segment_id or 'body'}'"
+                if end_of_segment
+                else f"date chip {op['date']} at {op.get('index')}"
             )
 
         elif op_type == "insert_doc_tab":
@@ -1102,6 +1194,7 @@ class BatchOperationManager:
 
         else:
             supported_types = [
+                "create_dropdown_definition",
                 "insert_text",
                 "delete_text",
                 "replace_text",
@@ -1120,6 +1213,9 @@ class BatchOperationManager:
                 "update_section_style",
                 "create_header_footer",
                 "insert_image",
+                "insert_person",
+                "insert_date",
+                "insert_dropdown",
                 "insert_doc_tab",
                 "delete_doc_tab",
                 "update_doc_tab",
@@ -1140,7 +1236,10 @@ class BatchOperationManager:
         return request, description
 
     async def _execute_batch_requests(
-        self, document_id: str, requests: list[dict[str, Any]]
+        self,
+        document_id: str,
+        requests: list[dict[str, Any]],
+        write_mode: str = "EDIT",
     ) -> dict[str, Any]:
         """
         Execute the batch requests against the Google Docs API.
@@ -1148,13 +1247,17 @@ class BatchOperationManager:
         Args:
             document_id: Document ID
             requests: List of API requests
+            write_mode: "EDIT" or "SUGGEST"
 
         Returns:
             API response
         """
         return await asyncio.to_thread(
             self.service.documents()
-            .batchUpdate(documentId=document_id, body={"requests": requests})
+            .batchUpdate(
+                documentId=document_id,
+                body=build_batch_update_body(requests, write_mode),
+            )
             .execute
         )
 
@@ -1182,6 +1285,56 @@ class BatchOperationManager:
                         created_tabs.append({"tab_id": tab_id, "title": title})
                     break
         return created_tabs
+
+    @staticmethod
+    def _extract_dropdown_results(
+        requests: list[dict[str, Any]], result: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        """IDs of each created dropdown definition and inserted chip, in request order."""
+        results = []
+        for request, reply in zip(requests, result.get("replies", [])):
+            if "createDropdownDefinition" in reply:
+                definition = reply["createDropdownDefinition"].get(
+                    "dropdownDefinition", {}
+                )
+                options = definition.get("dropdownDefinitionProperties", {}).get(
+                    "options", []
+                )
+                results.append(
+                    {
+                        "title": request["createDropdownDefinition"][
+                            "dropdownDefinition"
+                        ]["dropdownDefinitionProperties"]["title"],
+                        "dropdown_definition_id": definition.get(
+                            "dropdownDefinitionId"
+                        ),
+                        "tab_id": request["createDropdownDefinition"].get("tabId"),
+                        "options": [
+                            {
+                                "option_id": option.get("optionId"),
+                                "display_value": option.get("displayValue"),
+                            }
+                            for option in options
+                        ],
+                    }
+                )
+            elif "insertDropdown" in reply:
+                payload = request["insertDropdown"]
+                location = payload.get(
+                    "location", payload.get("endOfSegmentLocation", {})
+                )
+                chip = reply["insertDropdown"].get("dropdown", {})
+                results.append(
+                    {
+                        "dropdown_id": chip.get("dropdownId"),
+                        "dropdown_definition_id": payload["dropdownDefinitionId"],
+                        "selected_option_id": chip.get("dropdownProperties", {}).get(
+                            "selectedOptionId"
+                        ),
+                        "tab_id": location.get("tabId"),
+                    }
+                )
+        return results
 
     def _build_operation_summary(self, operation_descriptions: list[str]) -> str:
         """
@@ -1421,6 +1574,44 @@ class BatchOperationManager:
                         "height",
                     ],
                     "description": "Insert an inline image at a location or at the end of a segment",
+                },
+                "insert_person": {
+                    "required": ["email"],
+                    "optional": ["index", "end_of_segment", "segment_id", "tab_id"],
+                    "description": "Insert a person @mention smart chip",
+                },
+                "create_dropdown_definition": {
+                    "required": ["title", "options"],
+                    "optional": ["dropdown_definition_id", "tab_id"],
+                    "description": "Create a reusable native dropdown definition in a tab",
+                },
+                "insert_dropdown": {
+                    "required": ["dropdown_definition_id"],
+                    "optional": [
+                        "selected_option_id",
+                        "index",
+                        "end_of_segment",
+                        "segment_id",
+                        "tab_id",
+                        "after_heading",
+                        "before_heading",
+                        "anchor_text",
+                        "anchor_position",
+                    ],
+                    "description": "Insert a native dropdown chip using an existing definition",
+                },
+                "insert_date": {
+                    "required": ["date"],
+                    "optional": [
+                        "index",
+                        "end_of_segment",
+                        "segment_id",
+                        "tab_id",
+                        "date_format",
+                        "time_format",
+                        "timezone",
+                    ],
+                    "description": "Insert a date smart chip",
                 },
                 "insert_doc_tab": {
                     "required": ["title", "index"],
