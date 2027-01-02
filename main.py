@@ -561,6 +561,44 @@ def _restore_stdout() -> None:
         print(captured, end="", file=sys.stderr)
 
 
+def _preload_stdio_dependencies() -> None:
+    """Keep first calls working if a later uv sync replaces this process's files."""
+    from functools import cache
+
+    from googleapiclient import discovery_cache
+    from rich.cells import cell_len
+    from rich.emoji import Emoji
+
+    from auth.service_decorator import SERVICE_CONFIGS
+
+    # Lazy imports observed after initialize, including logging on error paths.
+    for module in (
+        "key_value.aio.stores.memory",
+        "jsonref",
+        "fastmcp.server.providers.prefab_synthesis",
+        "fastmcp.server.providers.prefab_payload",
+        "rich.traceback",
+        "pygments.lexers.python",
+        "pypdf.filters",
+        # Load callback dependencies without binding the listener.
+        "auth.oauth_callback_server",
+        "pydantic.v1",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.websockets.websockets_sansio_impl",
+        "uvicorn.lifespan.on",
+    ):
+        import_module(module)
+    Emoji.replace("")
+    cell_len("界")  # Load Rich's version-specific Unicode width table.
+
+    # build() reopens bundled JSON even for previously used APIs. Cache only
+    # static documents, never service objects, credentials or transports.
+    discovery_cache.get_static_doc = cache(discovery_cache.get_static_doc)
+    for config in SERVICE_CONFIGS.values():
+        discovery_cache.get_static_doc(config["service"], config["version"])
+    discovery_cache.get_static_doc("oauth2", "v2")
+
+
 def main():
     """
     Main entry point for the Google Workspace MCP server.
@@ -1111,6 +1149,7 @@ def main():
                 show_banner=False,
             )
         else:
+            _preload_stdio_dependencies()
             if http_port is not None:
                 # Dual transport: stdio for MCP client + HTTP for workspace-cli
                 import asyncio
