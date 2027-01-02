@@ -15,6 +15,26 @@ List a single page of calendars accessible to the authenticated user. Returns su
 | max_results | integer | no | | Max calendars per page. Omit for the API default |
 | page_token | string | no | | Token from a previous response's `Next page token` |
 
+### update_calendar
+Patch calendar metadata. Supply at least one optional field. Omitted fields keep their current values.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| calendar_id | string | yes | | ID from `list_calendars` |
+| summary | string | no | | Calendar title |
+| description | string | no | | Calendar description |
+| timezone | string | no | | IANA time zone |
+| location | string | no | | Geographic location |
+
+### delete_calendar
+Permanently delete a secondary calendar and all its events.
+
+| Parameter | Type | Required | Default | Notes |
+|-----------|------|----------|---------|-------|
+| user_google_email | string | yes | | |
+| calendar_id | string | yes | | Secondary calendar ID from `list_calendars`. Rejects `primary`. |
+
 ### manage_calendar
 Create a secondary calendar, or list, share, update, or remove a calendar's access control rules. `create` returns the new calendar's ID for use as `calendar_id` elsewhere. `list_sharing` returns each rule's role, scope, and rule ID for use with `update_sharing` and `unshare`.
 

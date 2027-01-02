@@ -131,6 +131,8 @@ For parameters: [references/drive.md](references/drive.md)
 | Task | Tool |
 |------|------|
 | List calendars | `list_calendars` |
+| Update calendar metadata | `update_calendar` |
+| Permanently delete a secondary calendar | `delete_calendar` |
 | Create secondary calendar / share calendar, list, update or remove access | `manage_calendar` |
 | Get events | `get_events` |
 | Create/update/delete/move event | `manage_event` |
@@ -298,9 +300,10 @@ For parameters: [references/search.md](references/search.md)
 
 | Task | Tool |
 |------|------|
+| List authenticated accounts | `list_google_accounts` |
 | Start OAuth flow | `start_google_auth` |
 
-Legacy OAuth 2.0 only -- disabled when OAuth 2.1 is enabled. In most cases, just call the tool you need and auth happens automatically. For parameters: [references/server-options.md](references/server-options.md#start_google_auth)
+`start_google_auth` is for legacy OAuth 2.0 only -- disabled when OAuth 2.1 is enabled. In most cases, just call the tool you need and auth happens automatically. For parameters: [references/server-options.md](references/server-options.md#start_google_auth)
 
 ## Common Workflows
 

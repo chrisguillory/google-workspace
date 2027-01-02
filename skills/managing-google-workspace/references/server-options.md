@@ -87,6 +87,10 @@ docker run -p 8000:8000 -e GOOGLE_OAUTH_CLIENT_ID=... -e GOOGLE_OAUTH_CLIENT_SEC
 
 ## Auth tool
 
+### list_google_accounts
+List the email addresses of authenticated accounts in the configured credential store.
+Takes no arguments. Stores without enumeration support return an explanatory message.
+
 ### start_google_auth
 Manually start the legacy OAuth 2.0 browser flow, e.g. to re-authenticate with different credentials or retry a failed automatic flow. Disabled when OAuth 2.1 is enabled; normally just call the tool you need and auth happens automatically.
 

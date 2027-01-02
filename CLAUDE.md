@@ -60,6 +60,8 @@ async def delete_calendar(service, user_google_email: str, calendar_id: str) -> 
 - `auth/service_decorator.py` injects the service. Use `calendar_read` for reads, `calendar_events` for event writes including moves, and `calendar` for calendar metadata, deletion and sharing. Local account discovery uses the credential store directly.
 - Assign each name once in `core/tool_tiers.yaml`. Tiers accumulate from core through extended to complete. `core/tool_registry.py` filters registered tools.
 
+Route each tool in `skills/managing-google-workspace/SKILL.md` and document its parameters under `references/` in that directory. The skill sync tests compare both with registered tools.
+
 ## OAuth callback port
 
 `auth/port_resolver.py` probes the preferred port and fallback range. Set
